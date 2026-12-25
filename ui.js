@@ -29,7 +29,30 @@ $('docs').innerHTML=icon('docs')+'计算说明';
 $('docs').onclick=()=>$('help').showModal();
 $('sources').innerHTML=models.map(m=>link(m.url,m.name)).join(' · ');
 const dot=i=>'<i class="dot" style="background:'+palette[i%palette.length]+'"></i>';
-function view(){
+// Safari still uses the native popup's select during input/change. Keep it,
+// its options and its ancestors connected while refreshing dependent fields.
+function renderInputs(markup,active){
+ const inputs=$('inputs');
+ if(!inputs||active?.tagName!=='SELECT'||!inputs.contains(active)){
+  $('workspace').innerHTML='<div class="layout"><aside id="inputs" class="panel sidebar">'+markup+'</aside><div id="output" aria-live="polite"></div></div>';
+  return;
+ }
+ const template=document.createElement('template');
+ template.innerHTML=markup;
+ let current=active,next=template.content.getElementById(active.id);
+ // Each step updates the siblings of the preserved branch, including
+ // controls added or removed when switching the backend or placement.
+ while(current!==inputs){
+  while(current.previousSibling)current.previousSibling.remove();
+  while(current.nextSibling)current.nextSibling.remove();
+  while(next.previousSibling)current.parentNode.insertBefore(next.previousSibling,current.parentNode.firstChild);
+  while(next.nextSibling)current.parentNode.appendChild(next.nextSibling);
+  if(current!==active)current.className=next.className;
+  current=current.parentNode;
+  next=next.parentNode;
+ }
+}
+function view(active){
  hideTip();
  const m=models[mid],s=states[mode],inf=['eco','infer'].includes(mode),cmp=mode==='compare';
  const tab=(id,title)=>'<button data-page="'+id+'" class="'+(mode===id?'on':'')+'" aria-pressed="'+(mode===id)+'">'+title+'</button>';
@@ -118,9 +141,9 @@ function view(){
   }
  }
  form+=section('tune','容量规划',num('safety','安全余量 (%)',0,1000,.1)+'<span class="small">仅用于计算建议配置容量</span>');
- $('workspace').innerHTML='<div class="layout"><aside id="inputs" class="panel sidebar"><button id="peek"></button>'+model+form+'</aside><div id="output" aria-live="polite"></div></div>';
+ renderInputs('<button id="peek"></button>'+model+form,active);
  $('peek').onclick=()=>$('output').scrollIntoView({behavior:'smooth'});
- $('pick').onchange=e=>{changeModel(+e.target.value);view()};
+ $('pick').onchange=e=>{changeModel(+e.target.value);view(e.target)};
  $('inputs').oninput=e=>{
   const a=e.target,k=a.name;if(!k)return;
   if(k!=='profile'&&((a.dataset.scope==='infer'||mode==='infer')&&!['initFree','util','cacheBudget','budgetMode','os','reserve','graphGiB','graphs','cap'].includes(k)||['prompts','samples','P'].includes(k)))clearProfile();
@@ -130,7 +153,7 @@ function view(){
   }
   if(a.validity.valid)s[k]=a.type==='checkbox'?a.checked:typeof defaults[mode][k]==='number'?+a.value:a.value;
   if(k==='backend'){lastTrain=s.backend;if(s.backend==='mega'&&s.ref==='cpu')s.ref='offload'}
-  if(['rollIdle','swap','adam','budgetMode','wrap','backend','algorithm','placement','cpu','entropy','fused','precision','weight'].includes(k)){if(s.wrap==='layer')s.groups=1;view()}else update();
+  if(['rollIdle','swap','adam','budgetMode','wrap','backend','algorithm','placement','cpu','entropy','fused','precision','weight'].includes(k)){if(s.wrap==='layer')s.groups=1;view(a)}else update();
  };
  update();
 }

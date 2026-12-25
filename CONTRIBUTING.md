@@ -33,3 +33,7 @@ echo "$scratch"
 ```
 
 先检查分片是否齐全、分类和参数形状是否变化，再复核生成的 `weights.js` 和 `tensors.js` 中的混合模型包裹表。添加架构还需更新模型注册、注意力与缓存路径、默认拓扑及测试。仅修改总参数量不足以支持新模型。
+
+## 浏览器回归
+
+可选安装 Playwright 后运行 `node scripts/check-selects.cjs`。默认使用 Chromium，设置 `BROWSER=webkit` 可测试 WebKit。传入已部署的网址可复测线上版本。测试覆盖四个模型、训练和推理子页、RL 后端与布局切换，检查当前下拉控件在事件期间保持挂载。Safari 的原生弹出菜单还需在 macOS 上手动选择验证。
