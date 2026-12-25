@@ -36,4 +36,6 @@ echo "$scratch"
 
 ## 浏览器回归
 
-可选安装 Playwright 后运行 `node scripts/check-selects.cjs`。默认使用 Chromium，设置 `BROWSER=webkit` 可测试 WebKit。传入已部署的网址可复测线上版本。测试覆盖四个模型、训练和推理子页、RL 后端与布局切换，检查当前下拉控件在事件期间保持挂载。Safari 的原生弹出菜单还需在 macOS 上手动选择验证。
+可选安装 Playwright（或 `playwright-core`）后运行 `node scripts/check-selects.cjs`。默认使用 Chromium，设置 `BROWSER=webkit` 可测试 WebKit。传入已部署的网址可复测线上版本。测试覆盖四个模型、训练和推理子页、RL 后端与布局切换，模拟原生菜单事件检查：`change`/`input` 回调同步执行期间 `#inputs` 内 DOM 零变动，切换前后 `#pick` 及其 `<option>` 节点引用不变。
+
+Safari / WebKit 约束：原生下拉弹出菜单在 `input`/`change` 回调期间仍持有 `<select>` 与 `<option>` 引用。严禁在 `<select>` 的 `input`/`change` 同步处理中删除、替换或移动下拉框（包括用 `innerHTML` 重建其父级容器）；表单重绘必须经 `scheduleView` 推迟到原生回调退出后执行。`#pick` 所在的 `#model-section` 在模型切换时永久驻留。Safari 原生弹出菜单还需在 macOS Safari 上手动选择验证。

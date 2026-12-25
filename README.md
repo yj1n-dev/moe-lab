@@ -1,6 +1,6 @@
 # MoE Lab
 
-**[打开在线工具 →](https://jin0608.github.io/moe-lab/)**　·　[计算原理](docs/architecture.md)　·　[开发与验证](CONTRIBUTING.md)
+**[打开在线工具 →](https://yj1n-dev.github.io/moe-lab/)**　·　[计算原理](docs/architecture.md)　·　[开发与验证](CONTRIBUTING.md)
 
 MoE Lab 用于大型 MoE 模型的训练、推理与强化学习资源规划。输入模型、卡数、并行度和目标负载，在浏览器中检查并行约束、比较各阶段的单卡显存，定位容量瓶颈。无需登录、安装软件或下载模型权重。
 
@@ -14,7 +14,7 @@ MoE Lab 源于 Kimi K3、DeepSeek V4 Pro 和 GLM-5.2 的训练实践。工程设
 
 ## 快速使用
 
-1. 打开 [MoE Lab](https://jin0608.github.io/moe-lab/)，选择「强化学习」、模型和训练后端，设置训推共卡或异卡。
+1. 打开 [MoE Lab](https://yj1n-dev.github.io/moe-lab/)，选择「强化学习」、模型和训练后端，设置训推共卡或异卡。
 2. 填写实际可见单卡容量、总卡数、并行策略、Prompt 数、回复数和长度。默认容量为 64 GiB。悬停或聚焦问号可查看参数含义。
 3. 进入「配置训练」检查分片、精度、重计算和卸载，进入「配置推理」设置实例并行、并发与缓存。点击「返回强化学习」查看整轮结果。
 4. 先检查并行约束和缓存缺口，再展开「分阶段显存」。修改一项配置，比较瓶颈阶段及容量变化。可导出 Excel 保存方案。

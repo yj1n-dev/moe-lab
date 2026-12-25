@@ -37,7 +37,7 @@ h2 svg,.section svg{color:var(--accent)}
 .layout{display:grid;grid-template-columns:minmax(346px,32%) minmax(0,1fr);gap:22px;align-items:start}
 .panel{background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow);border-radius:16px;padding:23px 26px;min-width:0}
 .sidebar{padding:22px 23px}
-.sidebar>section+section{border-top:1px solid var(--line);padding-top:19px;margin-top:21px}
+.sidebar>section+section,#form-fields>section{border-top:1px solid var(--line);padding-top:19px;margin-top:21px}
 .section{gap:9px;font-size:16px;font-weight:650;margin-bottom:15px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px 15px}
 label{display:block;font-size:14px;color:var(--mut);min-width:0}
