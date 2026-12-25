@@ -39,7 +39,7 @@ h2 svg,.section svg{color:var(--accent)}
 .layout{display:grid;grid-template-columns:minmax(346px,32%) minmax(0,1fr);gap:22px;align-items:start}
 .panel{background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow);border-radius:16px;padding:23px 26px;min-width:0}
 .sidebar{padding:22px 23px}
-.sidebar>section+section{border-top:1px solid var(--line);padding-top:19px;margin-top:21px}
+.sidebar>section+section,#form-fields>section{border-top:1px solid var(--line);padding-top:19px;margin-top:21px}
 .section{gap:9px;font-size:16px;font-weight:650;margin-bottom:15px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px 15px}
 label{display:block;font-size:14px;color:var(--mut);min-width:0}
@@ -3462,20 +3462,43 @@ $('docs').innerHTML=icon('docs')+'计算说明';
 $('docs').onclick=()=>$('help').showModal();
 $('sources').innerHTML=models.map(m=>link(m.url,m.name)).join(' · ');
 const dot=i=>'<i class="dot" style="background:'+palette[i%palette.length]+'"></i>';
-// Safari still uses the native popup's select during input/change. Keep it,
-// its options and its ancestors connected while refreshing dependent fields.
-function renderInputs(markup,active){
- const inputs=$('inputs');
- if(!inputs||active?.tagName!=='SELECT'||!inputs.contains(active)){
-  $('workspace').innerHTML='<div class="layout"><aside id="inputs" class="panel sidebar">'+markup+'</aside><div id="output" aria-live="polite"></div></div>';
+// WebKit native select popups still reference the select and its option nodes
+// during input/change callbacks and dismissal. Never remove or move a select
+// synchronously from those handlers: coalesce and defer form refreshes to a
+// macrotask after the native callback has unwound, and keep the model selector
+// section (including #pick and its options) permanently mounted across switches.
+let viewTimer=null,viewSeq=0;
+function scheduleView(opts={}){
+ clearTimeout(viewTimer);
+ const seq=++viewSeq;
+ viewTimer=setTimeout(()=>{
+  viewTimer=null;
+  if(seq!==viewSeq)return;
+  view(opts);
+ },0);
+}
+// Rebuild siblings around a preserved select without ever detaching the select
+// itself. Only runs from deferred view() tasks, never inside native popups.
+function renderFormFields(formMarkup,preserveSelectId){
+ const container=$('form-fields');
+ if(!preserveSelectId||preserveSelectId==='pick'||!container){
+  if(container)container.innerHTML=formMarkup;
   return;
  }
+ const active=document.getElementById(preserveSelectId);
  const template=document.createElement('template');
- template.innerHTML=markup;
- let current=active,next=template.content.getElementById(active.id);
- // Each step updates the siblings of the preserved branch, including
- // controls added or removed when switching the backend or placement.
- while(current!==inputs){
+ template.innerHTML=formMarkup;
+ const next0=template.content.getElementById(preserveSelectId);
+ if(!active||!container.contains(active)||!next0){container.innerHTML=formMarkup;return}
+ const curChain=[],nextChain=[];
+ for(let n=active;n&&n!==container;n=n.parentNode)curChain.push(n);
+ for(let n=next0;n&&n!==template.content;n=n.parentNode)nextChain.push(n);
+ if(curChain.length!==nextChain.length||curChain.some((n,i)=>n.tagName!==nextChain[i].tagName)){
+  container.innerHTML=formMarkup;
+  return;
+ }
+ let current=active,next=next0;
+ while(current!==container){
   while(current.previousSibling)current.previousSibling.remove();
   while(current.nextSibling)current.nextSibling.remove();
   while(next.previousSibling)current.parentNode.insertBefore(next.previousSibling,current.parentNode.firstChild);
@@ -3485,7 +3508,8 @@ function renderInputs(markup,active){
   next=next.parentNode;
  }
 }
-function view(active){
+function view(opts={}){
+ clearTimeout(viewTimer);viewTimer=null;viewSeq++;
  hideTip();
  const m=models[mid],s=states[mode],inf=['eco','infer'].includes(mode),cmp=mode==='compare';
  const tab=(id,title)=>'<button data-page="'+id+'" class="'+(mode===id?'on':'')+'" aria-pressed="'+(mode===id)+'">'+title+'</button>';
@@ -3528,7 +3552,9 @@ function view(active){
  }
  function check(k,t){return '<div class="toggle wide"><div class="fieldtitle"><label for="param-'+k+'">'+t+'</label>'+question(k,t)+'</div><input id="param-'+k+'" type="checkbox" name="'+k+'" '+(s[k]?'checked':'')+'></div>'}
  function section(i,title,body){return '<section><h2 class="section">'+icon(i,18)+title+'</h2><div class="grid">'+body+'</div></section>'}
- const model=section('model','模型选择'+question('pick','模型选择'),'<div class="wide"><div class="model"><span>'+(mid?icon('model',22):'<b>K</b>')+'</span><select id="pick" aria-label="选择模型">'+models.map(x=>'<option value="'+x.id+'" '+(x.id===mid?'selected':'')+'>'+x.name+'</option>').join('')+'</select></div><div class="modelinfo"><span class="tag">MoE · '+size(m)+'</span><span class="tag alt">'+m.L+' 层</span><span class="tag alt">Top-'+m.K+' / '+m.E+' 专家</span></div></div>');
+ const modelMeta='<span class="tag">MoE · '+size(m)+'</span><span class="tag alt">'+m.L+' 层</span><span class="tag alt">Top-'+m.K+' / '+m.E+' 专家</span>';
+ const modelBadge=mid?icon('model',22):'<b>K</b>';
+ const model='<section id="model-section"><h2 class="section">'+icon('model',18)+'模型选择'+question('pick','模型选择')+'</h2><div class="grid"><div class="wide"><div class="model"><span id="model-badge">'+modelBadge+'</span><select id="pick" aria-label="选择模型">'+models.map(x=>'<option value="'+x.id+'" '+(x.id===mid?'selected':'')+'>'+x.name+'</option>').join('')+'</select></div><div class="modelinfo">'+modelMeta+'</div></div></div></section>';
  let form= '';
  if(rl){
   const shared=s.placement==='shared',ppo=s.algorithm==='PPO';
@@ -3574,9 +3600,17 @@ function view(active){
   }
  }
  form+=section('tune','容量规划',num('safety','安全余量 (%)',0,1000,.1)+'<span class="small">仅用于计算建议配置容量</span>');
- renderInputs('<button id="peek"></button>'+model+form,active);
+ const inputs=$('inputs');
+ if(opts.preserveSelectId&&inputs&&$('model-section')&&$('pick')&&$('form-fields')){
+  $('model-badge').innerHTML=modelBadge;
+  document.querySelector('#model-section .modelinfo').innerHTML=modelMeta;
+  $('pick').value=String(mid);
+  renderFormFields(form,opts.preserveSelectId);
+ }else{
+  $('workspace').innerHTML='<div class="layout"><aside id="inputs" class="panel sidebar"><button id="peek"></button>'+model+'<div id="form-fields">'+form+'</div></aside><div id="output" aria-live="polite"></div></div>';
+ }
  $('peek').onclick=()=>$('output').scrollIntoView({behavior:'smooth'});
- $('pick').onchange=e=>{changeModel(+e.target.value);view(e.target)};
+ $('pick').onchange=e=>{changeModel(+e.target.value);scheduleView({preserveSelectId:'pick'})};
  $('inputs').oninput=e=>{
   const a=e.target,k=a.name;if(!k)return;
   if(k!=='profile'&&((a.dataset.scope==='infer'||mode==='infer')&&!['initFree','util','cacheBudget','budgetMode','os','reserve','graphGiB','graphs','cap'].includes(k)||['prompts','samples','P'].includes(k)))clearProfile();
@@ -3586,7 +3620,7 @@ function view(active){
   }
   if(a.validity.valid)s[k]=a.type==='checkbox'?a.checked:typeof defaults[mode][k]==='number'?+a.value:a.value;
   if(k==='backend'){lastTrain=s.backend;if(s.backend==='mega'&&s.ref==='cpu')s.ref='offload'}
-  if(['rollIdle','swap','adam','budgetMode','wrap','backend','algorithm','placement','cpu','entropy','fused','precision','weight'].includes(k)){if(s.wrap==='layer')s.groups=1;view(a)}else update();
+  if(['rollIdle','swap','adam','budgetMode','wrap','backend','algorithm','placement','cpu','entropy','fused','precision','weight'].includes(k)){if(s.wrap==='layer')s.groups=1;if(a.tagName==='SELECT'&&a.id)scheduleView({preserveSelectId:a.id});else if(a.tagName==='SELECT')scheduleView();else view()}else update();
  };
  update();
 }
