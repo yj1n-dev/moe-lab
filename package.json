@@ -1,0 +1,11 @@
+{
+  "name": "moe-lab",
+  "private": true,
+  "description": "Memory planning for MoE training, inference and reinforcement learning on Ascend NPUs",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node test.mjs",
+    "check": "node test.mjs && node build.mjs && node scripts/check-build.mjs"
+  }
+}

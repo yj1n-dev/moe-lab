@@ -1,0 +1,1470 @@
+/*
+ * Formula engine adapted from kvcache-ai/kvcache-blog at commit
+ * d455485bd1c5265951849f011a60564da1b23cfe (MIT License).
+ * See ../../THIRD_PARTY_NOTICES.md.
+ */
+(function (root, factory) {
+  if (typeof module === "object" && module.exports) {
+    module.exports = factory();
+  } else {
+    root.KVCacheCalculator = factory();
+  }
+})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+  "use strict";
+
+  const BYTES_PER_GB = 1e9;
+  const BYTES_PER_GIB = 1024 ** 3;
+  const RESULT_DIGITS = 5;
+  const QWEN_LINEAR_CONV_BYTES_PER_ELEMENT = 2;
+  const QWEN_LINEAR_RECURRENT_BYTES_PER_ELEMENT = 4;
+
+  const DEFAULT_PRECISIONS = {
+    bf16_fp16: { label: "BF16 / FP16", bytesPerElement: 2 },
+    fp8_int8: { label: "FP8 / INT8", bytesPerElement: 1 },
+    fp4_int4: { label: "FP4 / INT4", bytesPerElement: 0.5 },
+  };
+
+  const FORMULA_LABELS = {
+    standard_gqa: "Standard MHA/GQA",
+    mla: "MLA latent KV",
+    dsa_mla: "DSA/MLA with indexer",
+    qwen_linear_full_hybrid: "Qwen linear/full hybrid",
+    mixed_full_sliding_gqa: "Mixed full/sliding GQA",
+    sliding_gqa: "Sliding-window GQA",
+    minimax_msa: "MiniMax MSA sparse attention",
+    deepseek_v4_hybrid: "DeepSeek V4 hybrid sparse attention",
+  };
+
+  function toPositiveNumber(value, fallback) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  }
+
+  function toPositiveInteger(value, fallback) {
+    return Math.max(1, Math.floor(toPositiveNumber(value, fallback)));
+  }
+
+  function normalizePrecisionOptions(precisionOptions, fallback) {
+    if (!Array.isArray(precisionOptions)) return fallback;
+    return Object.fromEntries(
+      precisionOptions.map((option) => [
+        option.id,
+        {
+          label: option.label,
+          bytesPerElement: Number(option.bytes_per_element),
+        },
+      ]),
+    );
+  }
+
+  function precisionOptions(options) {
+    return normalizePrecisionOptions(options && options.precisionOptions, DEFAULT_PRECISIONS);
+  }
+
+  function isDeepSeekV4(model) {
+    return model && model.formula === "deepseek_v4_hybrid";
+  }
+
+  function hasIndexerCache(model) {
+    return Boolean(model && model.fields && Number.isFinite(Number(model.fields.index_head_dim)));
+  }
+
+  function safeNumber(value, fallback) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+
+  function draftLayerCount(model) {
+    if (!model || !model.fields) return 0;
+    if (model.fields.disable_draft_kv_cache === true) return 0;
+    const nextnLayers = safeNumber(model.fields.num_nextn_predict_layers, 0);
+    if (nextnLayers > 0) return nextnLayers;
+    if (model.fields.use_mtp === true) {
+      return (
+        safeNumber(model.fields.num_mtp_modules, 0) *
+        safeNumber(model.fields.mtp_transformer_layers, 0)
+      );
+    }
+    return 0;
+  }
+
+  function hasDraftKvCache(model) {
+    if (!model || !model.fields) return false;
+    if (isDeepSeekV4(model)) {
+      const layers = safeNumber(model.fields.num_hidden_layers, 0);
+      return Array.isArray(model.fields.compress_ratios) && model.fields.compress_ratios.length > layers;
+    }
+    return draftLayerCount(model) > 0;
+  }
+
+  function hasLinearAttentionState(model) {
+    return Boolean(model && model.formula === "qwen_linear_full_hybrid");
+  }
+
+  function toBoolean(value) {
+    return value === true || value === "true" || value === "on" || value === "1";
+  }
+
+  function defaultPrecisionId(model, options) {
+    const optionsById = precisionOptions(options || {});
+    if (isDeepSeekV4(model) && optionsById.fp8_int8) return "fp8_int8";
+    return optionsById.bf16_fp16 ? "bf16_fp16" : Object.keys(optionsById)[0];
+  }
+
+  function indexerPrecisionOptions(options) {
+    return normalizePrecisionOptions(
+      options && options.indexerPrecisionOptions,
+      precisionOptions(options || {}),
+    );
+  }
+
+  function fixedIndexerPrecisionId(model) {
+    return model && model.fields && typeof model.fields.indexer_fixed_precision_id === "string"
+      ? model.fields.indexer_fixed_precision_id
+      : undefined;
+  }
+
+  function defaultIndexerPrecisionId(model, options, fallbackPrecisionId) {
+    const optionsById = indexerPrecisionOptions(options || {});
+    const fixedPrecisionId = fixedIndexerPrecisionId(model);
+    if (fixedPrecisionId && optionsById[fixedPrecisionId]) return fixedPrecisionId;
+    if (isDeepSeekV4(model) && optionsById.fp4_int4) return "fp4_int4";
+    if (fallbackPrecisionId && optionsById[fallbackPrecisionId]) return fallbackPrecisionId;
+    if (optionsById.bf16_fp16) return "bf16_fp16";
+    return optionsById.fp4_int4 ? "fp4_int4" : Object.keys(optionsById)[0];
+  }
+
+  function getPrecisionProfile(precisionId, options, fallbackId) {
+    const optionsById = precisionOptions(options || {});
+    const selected = optionsById[precisionId] || optionsById[fallbackId] || DEFAULT_PRECISIONS.bf16_fp16;
+    return {
+      label: selected.label,
+      bytesPerElement: selected.bytesPerElement,
+    };
+  }
+
+  function getIndexerPrecisionProfile(precisionId, options, model, fallbackPrecisionId) {
+    const optionsById = indexerPrecisionOptions(options || {});
+    const fixedPrecisionId = fixedIndexerPrecisionId(model);
+    const selected =
+      (fixedPrecisionId && optionsById[fixedPrecisionId]) ||
+      optionsById[precisionId] ||
+      optionsById[defaultIndexerPrecisionId(model, options, fallbackPrecisionId)] ||
+      DEFAULT_PRECISIONS.fp4_int4;
+    return {
+      label: selected.label,
+      bytesPerElement: selected.bytesPerElement,
+    };
+  }
+
+  function getField(model, name) {
+    if (!model || !model.fields || !Number.isFinite(Number(model.fields[name]))) {
+      throw new Error(`Model ${model ? model.id : ""} is missing numeric field ${name}`);
+    }
+    return Number(model.fields[name]);
+  }
+
+  function optionalField(model, name, fallback) {
+    if (model && model.fields && Number.isFinite(Number(model.fields[name]))) {
+      return Number(model.fields[name]);
+    }
+    return fallback;
+  }
+
+  function fieldList(model, names) {
+    const fields = model && model.fields;
+    if (!fields || typeof fields !== "object") return "";
+    return names
+      .filter((name) => Object.prototype.hasOwnProperty.call(fields, name))
+      .map((name) => `${name}=${fields[name]}`)
+      .join(", ");
+  }
+
+  function indexerLayerPlan(model, layers, draftLayers) {
+    const mainIndexerLayers = optionalField(model, "indexer_full_layers", layers);
+    const sharedIndexerLayers = optionalField(
+      model,
+      "indexer_shared_layers",
+      Math.max(0, layers - mainIndexerLayers),
+    );
+    const draftIndexerLayers =
+      draftLayers > 0 ? optionalField(model, "draft_indexer_layers", draftLayers) : 0;
+    return {
+      mainIndexerLayers,
+      sharedIndexerLayers,
+      draftIndexerLayers,
+      activeIndexerLayers: mainIndexerLayers + draftIndexerLayers,
+    };
+  }
+
+  function countByValue(values, target) {
+    return values.filter((value) => Number(value) === target).length;
+  }
+
+  function calculateElementsPerSequence(model, tokens, settings) {
+    const formula = model.formula;
+    const includeDraftKvCache = toBoolean(settings && settings.includeDraftKvCache);
+    const includeLinearAttentionState = toBoolean(settings && settings.includeLinearAttentionState);
+
+    if (formula === "standard_gqa") {
+      const layers = getField(model, "num_hidden_layers");
+      const draftLayers = includeDraftKvCache ? draftLayerCount(model) : 0;
+      const activeLayers = layers + draftLayers;
+      const kvHeads = getField(model, "num_key_value_heads");
+      const headDim = getField(model, "head_dim");
+      const elementsPerToken = activeLayers * 2 * kvHeads * headDim;
+      return {
+        elementsPerSequence: elementsPerToken * tokens,
+        elementsPerToken,
+        formulaLabel: FORMULA_LABELS[formula],
+        formulaText:
+          "active_layers = main_layers + draft_layers_if_enabled\ntotal_bytes = tokens * sequences * active_layers * 2 * num_key_value_heads * head_dim * precision_bytes",
+        formulaRows: [
+          {
+            name: "active_layers",
+            expression: "main_layers + draft_layers_if_enabled",
+            description: "Draft layers are counted only when Include draft KV cache is enabled for models that define an MTP/draft stack.",
+          },
+          {
+            name: "total_bytes",
+            expression: "tokens x sequences x active_layers x 2 x num_key_value_heads x head_dim x precision_bytes",
+            description: "Total KV cache bytes for all cached tokens and concurrent sequences.",
+          },
+        ],
+        note: "Production estimate of base KV payload; allocator and memory-pool bytes are excluded. Draft KV is included only when the checkbox is enabled.",
+        byteGroups: [{ role: "kv", label: "KV cache", heads: kvHeads, elements: elementsPerToken * tokens }],
+        components: [
+          ["Main layers", layers],
+          ["Draft layers included", draftLayers, "Extra MTP/draft layers included in KV capacity when the checkbox is enabled."],
+          ["Per-token elements", elementsPerToken, "Number of scalar KV elements needed for one token before multiplying by precision bytes."],
+          ["Model fields", fieldList(model, ["num_hidden_layers", "num_key_value_heads", "head_dim"])],
+        ],
+      };
+    }
+
+    if (formula === "mla") {
+      const layers = getField(model, "num_hidden_layers");
+      const draftLayers = includeDraftKvCache ? draftLayerCount(model) : 0;
+      const activeLayers = layers + draftLayers;
+      const kvRank = getField(model, "kv_lora_rank");
+      const ropeDim = getField(model, "qk_rope_head_dim");
+      const elementsPerToken = activeLayers * (kvRank + ropeDim);
+      return {
+        elementsPerSequence: elementsPerToken * tokens,
+        elementsPerToken,
+        formulaLabel: FORMULA_LABELS[formula],
+        formulaText:
+          "active_layers = main_layers + draft_layers_if_enabled\ntotal_bytes = tokens * sequences * active_layers * (kv_lora_rank + qk_rope_head_dim) * precision_bytes",
+        formulaRows: [
+          {
+            name: "active_layers",
+            expression: "main_layers + draft_layers_if_enabled",
+            description: "Draft layers are counted only when Include draft KV cache is enabled for models that define an MTP/draft stack.",
+          },
+          {
+            name: "total_bytes",
+            expression: "tokens x sequences x active_layers x (kv_lora_rank + qk_rope_head_dim) x precision_bytes",
+            description: "Total latent KV bytes for all cached tokens and concurrent sequences.",
+          },
+        ],
+        note: "Production estimate of MLA latent KV payload; allocator and memory-pool bytes are excluded. Draft KV is included only when the checkbox is enabled.",
+        byteGroups: [{ role: "kv", label: "KV cache", heads: 1, elements: elementsPerToken * tokens }],
+        components: [
+          ["Main layers", layers],
+          ["Draft layers included", draftLayers, "Extra MTP/draft layers included in KV capacity when the checkbox is enabled."],
+          ["Per-token elements", elementsPerToken, "Number of scalar latent KV elements needed for one token before multiplying by precision bytes."],
+          ["Model fields", fieldList(model, ["num_hidden_layers", "kv_lora_rank", "qk_rope_head_dim"])],
+        ],
+      };
+    }
+
+    if (formula === "dsa_mla") {
+      const layers = getField(model, "num_hidden_layers");
+      const draftLayers = includeDraftKvCache ? draftLayerCount(model) : 0;
+      const activeLayers = layers + draftLayers;
+      const indexerPlan = indexerLayerPlan(model, layers, draftLayers);
+      const indexDim = getField(model, "index_head_dim");
+      const indexKeyHeads = getField(model, "index_num_key_heads");
+      const indexQueryHeads = optionalField(model, "index_n_heads", indexKeyHeads);
+      const kvRank = getField(model, "kv_lora_rank");
+      const ropeDim = getField(model, "qk_rope_head_dim");
+      const kvElementsPerLayer = kvRank + ropeDim;
+      const indexerElementsPerLayer = indexKeyHeads * indexDim;
+
+      const kvElementsPerToken = activeLayers * kvElementsPerLayer;
+      const indexerElementsPerToken =
+        indexerPlan.activeIndexerLayers * indexerElementsPerLayer;
+      const elementsPerToken = kvElementsPerToken + indexerElementsPerToken;
+      return {
+        elementsPerSequence: elementsPerToken * tokens,
+        elementsPerToken,
+        formulaLabel: FORMULA_LABELS[formula],
+        formulaText:
+          "active_layers = main_layers + draft_layers_if_enabled\nactive_indexer_layers = main_indexer_layers + draft_indexer_layers_if_enabled\nkv_bytes = tokens * sequences * active_layers * (kv_lora_rank + qk_rope_head_dim) * kv_precision_bytes\nindexer_bytes = tokens * sequences * active_indexer_layers * index_num_key_heads * index_head_dim * indexer_precision_bytes\ntotal_bytes = kv_bytes + indexer_bytes",
+        formulaRows: [
+          {
+            name: "active_layers",
+            expression: "main_layers + draft_layers_if_enabled",
+            description: "Draft layers are counted only when Include draft KV cache is enabled for models that define a next-token prediction stack.",
+          },
+          {
+            name: "active_indexer_layers",
+            expression: "main_indexer_layers + draft_indexer_layers_if_enabled",
+            description: "For DSA models with shared indexer layers, only full indexer layers allocate independent indexer key cache.",
+          },
+          {
+            name: "kv_bytes",
+            expression: "tokens x sequences x active_layers x (kv_lora_rank + qk_rope_head_dim) x kv_precision_bytes",
+            description: "Latent KV payload stored by the production MLA/DSA path.",
+          },
+          {
+            name: "indexer_bytes",
+            expression: "tokens x sequences x active_indexer_layers x index_num_key_heads x index_head_dim x indexer_precision_bytes",
+            description: "Additional per-token indexer state used by the indexer attention path.",
+          },
+          {
+            name: "total_bytes",
+            expression: "kv_bytes + indexer_bytes",
+            description: "Combined cache payload after applying the selected KV and indexer precisions.",
+          },
+        ],
+        note: indexerPlan.sharedIndexerLayers > 0
+          ? "Production estimate uses latent KV plus independently stored indexer state; shared indexer layers reuse the full indexer layers' selection. Expanded HF-compatible cache is not included."
+          : "Production estimate uses latent KV plus indexer state; expanded HF-compatible cache is not included.",
+        byteGroups: [
+          { role: "kv", label: "KV cache", heads: 1, elements: kvElementsPerToken * tokens },
+          { role: "indexer", label: "Indexer cache", heads: indexKeyHeads, elements: indexerElementsPerToken * tokens },
+        ],
+        components: [
+          ["Main layers", layers],
+          ["Draft layers included", draftLayers, "Extra next-token prediction layers included in KV capacity when the checkbox is enabled."],
+          ["Main indexer layers", indexerPlan.mainIndexerLayers, "Full indexer layers that allocate independent indexer key cache."],
+          ["Shared indexer layers", indexerPlan.sharedIndexerLayers, "DSA layers that reuse the previous full indexer layer's top-k selection."],
+          ["Draft indexer layers included", indexerPlan.draftIndexerLayers, "Draft/MTP indexer layers counted when Include draft KV cache is enabled."],
+          ["KV elements per token", kvElementsPerToken, "Latent KV elements per token before applying KV precision."],
+          ["Indexer elements per token", indexerElementsPerToken, "Indexer elements per token before applying indexer precision."],
+          ["Index Q heads", indexQueryHeads, "Indexer query heads used for scoring."],
+          ["Index K heads", indexKeyHeads, "Stored Indexer key heads used by both cache sizing and TP distribution."],
+          ["Per-token elements", elementsPerToken, "KV plus indexer scalar elements per token before multiplying by precision bytes."],
+          ["Model fields", fieldList(model, ["num_hidden_layers", "kv_lora_rank", "qk_rope_head_dim", "index_head_dim", "index_n_heads", "index_num_key_heads", "indexer_full_layers", "indexer_shared_layers", "draft_indexer_layers"])],
+        ],
+      };
+    }
+
+    if (formula === "qwen_linear_full_hybrid") {
+      const layers = getField(model, "num_hidden_layers");
+      const fullLayers = getField(model, "full_attention_layers");
+      const linearLayers = getField(model, "linear_attention_layers");
+      const kvHeads = getField(model, "num_key_value_heads");
+      const headDim = getField(model, "head_dim");
+      const linearKeyHeads = getField(model, "linear_num_key_heads");
+      const linearKeyDim = getField(model, "linear_key_head_dim");
+      const linearValueHeads = getField(model, "linear_num_value_heads");
+      const linearValueDim = getField(model, "linear_value_head_dim");
+      const linearConvKernel = getField(model, "linear_conv_kernel_dim");
+      const mtpLayers = optionalField(model, "mtp_num_hidden_layers", 0);
+      // Speculative decoding (RFC #9, semantics from RFC #1): the target model keeps
+      // 1 + N copies of the GDN state for rollback, and each conv state widens to K - 1 + N.
+      const specTokens = Math.max(0, Math.floor(Number(settings && settings.specTokens) || 0));
+      const stateCopies = specTokens > 0 ? 1 + specTokens : 1;
+      const convLength = specTokens > 0 ? linearConvKernel - 1 + specTokens : linearConvKernel;
+      const elementsPerToken = fullLayers * 2 * kvHeads * headDim;
+      const fullElements = elementsPerToken * tokens;
+      const linearKeyConvElements =
+        linearLayers * stateCopies * convLength * 2 * linearKeyHeads * linearKeyDim;
+      const linearValueConvElements =
+        linearLayers * stateCopies * convLength * linearValueHeads * linearValueDim;
+      const linearConvElements = linearKeyConvElements + linearValueConvElements;
+      const linearRecurrentElements =
+        linearLayers * stateCopies * linearValueHeads * linearKeyDim * linearValueDim;
+      const byteGroups = [{ role: "kv", label: "Full-attention KV cache", heads: kvHeads, elements: fullElements }];
+      const formulaRows = [
+        {
+          name: "full_kv_bytes",
+          expression: "tokens x sequences x full_attention_layers x 2 x num_key_value_heads x head_dim x precision_bytes",
+          description: "Only Qwen full-attention layers are counted as ordinary token-linear KV cache.",
+        },
+      ];
+
+      if (includeLinearAttentionState) {
+        byteGroups.push(
+          {
+            role: "linear_state",
+            label: "Linear-attention key conv state",
+            heads: linearKeyHeads,
+            bytesPerSequence: linearKeyConvElements * QWEN_LINEAR_CONV_BYTES_PER_ELEMENT,
+          },
+          {
+            role: "linear_state",
+            label: "Linear-attention value conv state",
+            heads: linearValueHeads,
+            bytesPerSequence: linearValueConvElements * QWEN_LINEAR_CONV_BYTES_PER_ELEMENT,
+          },
+          {
+            role: "linear_state",
+            label: "Linear-attention recurrent state",
+            heads: linearValueHeads,
+            bytesPerSequence: linearRecurrentElements * QWEN_LINEAR_RECURRENT_BYTES_PER_ELEMENT,
+          },
+        );
+        formulaRows.push(
+          {
+            name: "linear_conv_state_bytes",
+            expression:
+              specTokens > 0
+                ? "sequences x linear_attention_layers x (1 + num_speculative_tokens) x (linear_conv_kernel_dim - 1 + num_speculative_tokens) x (2 x linear_num_key_heads x linear_key_head_dim + linear_num_value_heads x linear_value_head_dim) x 2"
+                : "sequences x linear_attention_layers x linear_conv_kernel_dim x (2 x linear_num_key_heads x linear_key_head_dim + linear_num_value_heads x linear_value_head_dim) x 2",
+            description: specTokens > 0
+              ? "Speculative decoding keeps 1 + N conv-state copies of length K - 1 + N, estimated at BF16/FP16 precision."
+              : "Fixed-size Qwen linear-attention convolution state, estimated at BF16/FP16 precision.",
+          },
+          {
+            name: "linear_recurrent_state_bytes",
+            expression:
+              specTokens > 0
+                ? "sequences x linear_attention_layers x (1 + num_speculative_tokens) x linear_num_value_heads x linear_key_head_dim x linear_value_head_dim x 4"
+                : "sequences x linear_attention_layers x linear_num_value_heads x linear_key_head_dim x linear_value_head_dim x 4",
+            description: specTokens > 0
+              ? "Speculative decoding keeps 1 + N recurrent-state copies for rollback, still estimated at FP32 precision."
+              : "Fixed-size Qwen Gated DeltaNet recurrent state, estimated at FP32 precision.",
+          },
+          {
+            name: "total_bytes",
+            expression: "full_kv_bytes + linear_conv_state_bytes + linear_recurrent_state_bytes",
+            description: "Ordinary full-attention KV plus optional Qwen linear-attention runtime state.",
+          },
+        );
+      } else {
+        formulaRows.push(
+          {
+            name: "linear_attention_state",
+            expression: "excluded unless Include linear-attention state is enabled",
+            description: "Qwen linear-attention / Gated DeltaNet layers keep non-standard recurrent and convolution state rather than ordinary per-token K/V tensors.",
+          },
+          {
+            name: "total_bytes",
+            expression: "full_kv_bytes",
+            description: "Capacity-planning estimate for reusable ordinary KV payload only.",
+          },
+        );
+      }
+
+      return {
+        elementsPerSequence:
+          fullElements + (includeLinearAttentionState ? linearConvElements + linearRecurrentElements : 0),
+        elementsPerToken,
+        formulaLabel: FORMULA_LABELS[formula],
+        formulaText:
+          "full_kv_bytes = tokens * sequences * full_attention_layers * 2 * num_key_value_heads * head_dim * precision_bytes\ntotal_bytes = full_kv_bytes + optional_linear_attention_state_bytes",
+        formulaRows,
+        note: includeLinearAttentionState
+          ? (specTokens > 0
+            ? "Speculative decoding raises the target model cache: the GDN state keeps 1 + N copies for rollback and each conv state widens to K - 1 + N, so linear-attention state grows with num_speculative_tokens even though it is not per-token KV."
+            : "Qwen linear-attention state is sequence-level runtime state, not per-token KV. It does not grow linearly with tokens, so it matters more for short prompts and is diluted by full-attention KV at long context.")
+          : "Qwen linear-attention recurrent/conv state is not ordinary per-token KV and is excluded by default. Enable the linear-attention state option to add a fixed runtime-state estimate.",
+        byteGroups,
+        components: [
+          ["Main layers", layers],
+          ["Full-attention layers", fullLayers, "Layers counted as ordinary token-linear KV cache."],
+          ["Linear-attention layers", linearLayers, "Qwen Gated DeltaNet layers whose runtime state is optional and does not grow linearly with token count."],
+          ["Linear state included", includeLinearAttentionState ? "Yes" : "No", "When enabled, adds fixed convolution and recurrent state for Qwen linear-attention layers."],
+          ...(specTokens > 0 ? [["Speculative tokens", specTokens, "Speculative decoding keeps 1 + N copies of the GDN conv/recurrent state for rollback, and widens each conv state to K - 1 + N positions."]] : []),
+          ["Linear conv elements", linearConvElements, "Fixed convolution-state scalar elements per sequence before applying the 2-byte estimate."],
+          ["Linear recurrent elements", linearRecurrentElements, "Fixed recurrent-state scalar elements per sequence before applying the 4-byte estimate."],
+          ["MTP layers not included", mtpLayers, "Qwen3.5/3.6/3.8 configs expose MTP layers, but the cache shape is not explicit enough to include defensibly."],
+          ["Per-token elements", elementsPerToken, "Ordinary full-attention KV scalar elements per token before multiplying by precision bytes."],
+          ["Model fields", fieldList(model, ["num_hidden_layers", "full_attention_layers", "linear_attention_layers", "num_key_value_heads", "head_dim", "linear_num_key_heads", "linear_key_head_dim", "linear_num_value_heads", "linear_value_head_dim", "linear_conv_kernel_dim"])],
+        ],
+      };
+    }
+
+    if (formula === "mixed_full_sliding_gqa") {
+      const layers = getField(model, "num_hidden_layers");
+      const fullLayers = getField(model, "full_attention_layers");
+      const slidingLayers = getField(model, "sliding_attention_layers");
+      const kvHeads = getField(model, "num_key_value_heads");
+      const headDim = getField(model, "head_dim");
+      const fullKvHeads = optionalField(model, "num_global_key_value_heads", kvHeads);
+      const fullHeadDim = optionalField(model, "global_head_dim", headDim);
+      const fullVHeadDim = optionalField(
+        model,
+        "global_v_head_dim",
+        optionalField(model, "v_head_dim", fullHeadDim),
+      );
+      const slidingKvHeads = optionalField(
+        model,
+        "swa_num_key_value_heads",
+        optionalField(model, "sliding_num_key_value_heads", kvHeads),
+      );
+      const slidingHeadDim = optionalField(
+        model,
+        "swa_head_dim",
+        optionalField(model, "sliding_head_dim", headDim),
+      );
+      const slidingVHeadDim = optionalField(
+        model,
+        "swa_v_head_dim",
+        optionalField(model, "sliding_v_head_dim", optionalField(model, "v_head_dim", slidingHeadDim)),
+      );
+      const slidingWindow = getField(model, "sliding_window");
+      const retainedSlidingTokens = Math.min(tokens, slidingWindow);
+      // Sparse-attention indexer side cache (optional): a single key-only head whose entries
+      // are compressed once per index block, so it grows with ceil(tokens / index_block_size)
+      // instead of with the token count.  Models without index_head_dim keep the plain
+      // full/sliding layout and never emit an indexer group.
+      const indexerHeadDim = optionalField(model, "index_head_dim", 0);
+      const indexerBlockSize = Math.max(1, optionalField(model, "index_block_size", 1));
+      const indexerKeyHeads = Math.max(1, optionalField(model, "index_num_key_heads", 1));
+      const indexerMainLayers = optionalField(model, "indexer_full_layers", fullLayers);
+      // Draft/MTP layers keep their own layer mix.  Models whose draft layers are
+      // sliding-window (step-5's three next-N layers) must declare it; otherwise the draft
+      // stack is counted as full-attention KV, which overestimates the cache.
+      const draftLayers = includeDraftKvCache ? draftLayerCount(model) : 0;
+      const draftSlidingLayers = Math.min(
+        draftLayers,
+        Math.max(0, optionalField(model, "draft_sliding_attention_layers", 0)),
+      );
+      const draftFullLayers = Math.min(
+        draftLayers - draftSlidingLayers,
+        Math.max(0, optionalField(model, "draft_full_attention_layers", draftLayers - draftSlidingLayers)),
+      );
+      const draftIndexerLayers = Math.min(
+        draftFullLayers,
+        Math.max(0, optionalField(model, "draft_indexer_layers", draftFullLayers)),
+      );
+      const activeFullLayers = fullLayers + draftFullLayers;
+      const activeSlidingLayers = slidingLayers + draftSlidingLayers;
+      const fullElements = tokens * activeFullLayers * fullKvHeads * (fullHeadDim + fullVHeadDim);
+      const slidingElements = retainedSlidingTokens * activeSlidingLayers * slidingKvHeads * (slidingHeadDim + slidingVHeadDim);
+      const indexerLayers = indexerHeadDim > 0 ? indexerMainLayers + draftIndexerLayers : 0;
+      const indexerBlocks = indexerHeadDim > 0 ? Math.ceil(tokens / indexerBlockSize) : 0;
+      const indexerElements = indexerHeadDim > 0
+        ? indexerBlocks * indexerLayers * indexerKeyHeads * indexerHeadDim
+        : 0;
+      const elementsPerSequence = fullElements + slidingElements + indexerElements;
+      const hasIndexer = indexerElements > 0;
+      const baseFormulaLabel = FORMULA_LABELS[formula];
+      const baseFormulaText =
+        "full_kv_bytes = tokens * sequences * full_layers * full_kv_heads * (full_head_dim + full_v_head_dim) * precision_bytes\nsliding_kv_bytes = min(tokens, sliding_window) * sequences * sliding_layers * sliding_kv_heads * (sliding_head_dim + sliding_v_head_dim) * precision_bytes\ntotal_bytes = full_kv_bytes + sliding_kv_bytes";
+      const indexerFormulaText =
+        "indexer_bytes = ceil(tokens / index_block_size) * sequences * indexer_layers * index_num_key_heads * index_head_dim * indexer_precision_bytes\ntotal_bytes = full_kv_bytes + sliding_kv_bytes + indexer_bytes";
+      const formulaRows = [
+        {
+          name: "full_kv_bytes",
+          expression: "tokens x sequences x full_layers x full_kv_heads x (full_head_dim + full_v_head_dim) x precision_bytes",
+          description: "Full-attention layers retain ordinary KV for all cached tokens.",
+        },
+        {
+          name: "sliding_kv_bytes",
+          expression: "min(tokens, sliding_window) x sequences x sliding_layers x sliding_kv_heads x (sliding_head_dim + sliding_v_head_dim) x precision_bytes",
+          description: "Sliding-attention layers retain only the local window for each sequence.",
+        },
+      ];
+      if (hasIndexer) {
+        formulaRows.push({
+          name: "indexer_bytes",
+          expression: "ceil(tokens / index_block_size) x sequences x indexer_layers x index_num_key_heads x index_head_dim x indexer_precision_bytes",
+          description: "Sparse-attention indexer keeps one compressed key-only summary per index block, so it is much smaller than the KV cache it scores.",
+        });
+      }
+      formulaRows.push({
+        name: "total_bytes",
+        expression: hasIndexer ? "full_kv_bytes + sliding_kv_bytes + indexer_bytes" : "full_kv_bytes + sliding_kv_bytes",
+        description: hasIndexer
+          ? "Combined reusable full-attention KV, sliding-window KV and indexer payload."
+          : "Combined reusable full-attention and sliding-window KV payload.",
+      });
+      const components = [
+        ["Main layers", layers],
+        ["Stored layers", optionalField(model, "stored_layers", fullLayers + slidingLayers), "KV-producing layers counted after model-specific KV sharing, when configured."],
+        ["Full-attention layers", fullLayers, "Layers whose KV grows with total cached tokens."],
+        ["Sliding-attention layers", slidingLayers, "Layers whose KV is capped by the sliding window."],
+        ["Retained sliding tokens", retainedSlidingTokens, "min(tokens, sliding_window) for sliding-attention layers."],
+        ["Full K+V dims", fullHeadDim + fullVHeadDim, "Key plus value dimensions per full-attention KV head."],
+        ["Sliding K+V dims", slidingHeadDim + slidingVHeadDim, "Key plus value dimensions per sliding-window KV head."],
+        ["Full-attention elements", fullElements, "Full-attention scalar KV elements before applying precision bytes."],
+        ["Sliding-window elements", slidingElements, "Sliding-window scalar KV elements before applying precision bytes."],
+      ];
+      if (hasIndexer) {
+        components.push(
+          ["Indexer layers", indexerLayers, "Attention layers that also store an indexer summary; equals the sparse-attention layer count."],
+          ["Indexer block size", indexerBlockSize, "Tokens compressed into one indexer summary. This is a capacity divider, not a sliding-window cap."],
+          ["Indexer blocks per sequence", indexerBlocks, "ceil(tokens / index_block_size) summaries retained per indexer layer."],
+          ["Indexer elements", indexerElements, "Indexer scalar elements before applying the indexer precision."],
+        );
+      }
+      if (draftLayers > 0) {
+        components.push(
+          ["Draft layers included", draftLayers, "Extra MTP/next-N layers counted when draft KV is enabled."],
+          ["Draft sliding-attention layers", draftSlidingLayers, "Draft layers that keep a sliding-window cache instead of full-attention KV."],
+          ["Draft full-attention layers", draftFullLayers, "Draft layers whose KV grows with total cached tokens."],
+          ["Draft indexer layers", draftIndexerLayers, "Draft layers that also store an indexer summary."],
+        );
+      }
+      components.push(
+        ["Model fields", fieldList(model, ["num_hidden_layers", "full_attention_layers", "sliding_attention_layers", "num_key_value_heads", "num_global_key_value_heads", "head_dim", "global_head_dim", "v_head_dim", "global_v_head_dim", "swa_num_key_value_heads", "swa_head_dim", "swa_v_head_dim", "sliding_window", "index_head_dim", "index_block_size", "index_num_key_heads", "indexer_full_layers", "num_nextn_predict_layers", "draft_sliding_attention_layers", "draft_full_attention_layers", "draft_indexer_layers"])],
+      );
+      const byteGroups = [
+        { role: "kv", label: "Full-attention KV cache", heads: fullKvHeads, elements: fullElements },
+        { role: "kv", label: "Sliding-window KV cache", heads: slidingKvHeads, elements: slidingElements },
+      ];
+      if (hasIndexer) {
+        byteGroups.push({ role: "indexer", label: "Indexer cache", heads: indexerKeyHeads, elements: indexerElements });
+      }
+      return {
+        elementsPerSequence,
+        elementsPerToken: elementsPerSequence / tokens,
+        formulaLabel: hasIndexer ? `${baseFormulaLabel} + indexer` : baseFormulaLabel,
+        formulaText: hasIndexer ? `${baseFormulaText}\n${indexerFormulaText}` : baseFormulaText,
+        formulaRows,
+        note: hasIndexer
+          ? "Production estimate counts text-generation KV payload only. The indexer stores one compressed key-only summary per block and uses its own precision. Vision/audio encoder activations and allocator memory are excluded."
+          : "Production estimate counts text-generation KV payload only. Vision/audio encoder activations and allocator memory are excluded.",
+        byteGroups,
+        components,
+      };
+    }
+
+    if (formula === "sliding_gqa") {
+      const layers = getField(model, "num_hidden_layers");
+      const kvHeads = getField(model, "num_key_value_heads");
+      const headDim = getField(model, "head_dim");
+      const slidingWindow = getField(model, "sliding_window");
+      const retainedTokens = Math.min(tokens, slidingWindow);
+      const elements = retainedTokens * layers * 2 * kvHeads * headDim;
+      return {
+        elementsPerSequence: elements,
+        elementsPerToken: elements / tokens,
+        formulaLabel: FORMULA_LABELS[formula],
+        formulaText:
+          "sliding_kv_bytes = min(tokens, sliding_window) * sequences * layers * 2 * num_key_value_heads * head_dim * precision_bytes",
+        formulaRows: [
+          {
+            name: "sliding_kv_bytes",
+            expression: "min(tokens, sliding_window) x sequences x layers x 2 x num_key_value_heads x head_dim x precision_bytes",
+            description: "Sliding-window-only attention retains at most sliding_window tokens of KV per sequence.",
+          },
+          {
+            name: "total_bytes",
+            expression: "sliding_kv_bytes",
+            description: "Every layer uses sliding-window attention, so the window-capped KV payload is the whole cache.",
+          },
+        ],
+        note: "Production estimate for a sliding-window-only attention model; each layer retains at most sliding_window tokens of KV per sequence.",
+        byteGroups: [{ role: "kv", label: "Sliding-window KV cache", heads: kvHeads, elements }],
+        components: [
+          ["Main layers", layers],
+          ["Sliding window", slidingWindow, "Per-layer KV retention cap in tokens."],
+          ["Retained sliding tokens", retainedTokens, "min(tokens, sliding_window) for each attention layer."],
+          ["Per-token elements", layers * 2 * kvHeads * headDim, "Scalar KV elements per retained token before multiplying by precision bytes."],
+          ["Model fields", fieldList(model, ["num_hidden_layers", "num_key_value_heads", "head_dim", "sliding_window"])],
+        ],
+      };
+    }
+
+    // DeepSeek V4.1 的 KV 由 vllm-ascend 的"物理页"模型决定：每个 block 的页大小
+    // 已经把 MLA 压缩 KV、indexer K、SWA 窗口、compressor 状态合并为 max() 后的单页。
+    // 数值取自 vllm-ascend 的 production 布局测试
+    // (tests/ut/models/test_deepseek_v41_cache.py::test_production_layout_matches_design)：
+    // block_size=128 时 4 个 kv_source 槽的页为 [131072, 131072, 131072, 147712]，合计 540928 字节
+    // （该测试用 candidate_topk_blocks=16）；线上配置 candidate_topk_blocks=2048，candidate 缓冲多出
+    // (2048-16)×8×2 ≈ 32512 字节，故取 573440 字节/block，对应 vllm-ascend 文档的
+    // "1M token ≈ 4.18 GiB/device"。
+    if (formula === "dsv41_paged") {
+      const blockTokens = getField(model, "block_tokens");
+      const pageBytes = getField(model, "page_bytes_per_block");
+      const blocksPerSequence = Math.ceil(tokens / blockTokens);
+      // 页大小是按 BF16（2 字节/元素）测得的；换算成元素数后由精度档位乘回去，
+      // 这样 int8 / int4 / mxfp8 / mxfp4 才能得到不同的字节数。
+      const elementsPerSequence = (blocksPerSequence * pageBytes) / 2;
+      return {
+        components: [],
+        elementsPerSequence,
+        elementsPerToken: pageBytes / blockTokens / 2,
+        formulaLabel: FORMULA_LABELS[formula],
+        formulaRows: [
+          {
+            name: "blocks_per_sequence",
+            expression: "ceil(tokens / block_tokens)",
+            description: "每个序列占用的物理页数量，block_tokens 为页覆盖的 token 数（V4.1 为 128）。",
+          },
+          {
+            name: "elements_per_sequence",
+            expression: "blocks_per_sequence x page_bytes_per_block / 2",
+            description: "以 BF16 元素为单位；实际字节数由 KV precision 决定（INT8/MXFP8 减半，INT4/MXFP4 约四分之一）。",
+          },
+          {
+            name: "total_bytes",
+            expression: "elements_per_sequence x sequences x precision_bytes",
+            description: "物理页在 TP 间复制，单卡字节数等于该值。",
+          },
+        ],
+        formulaText:
+          "blocks_per_sequence = ceil(tokens / block_tokens)\nelements_per_sequence = blocks_per_sequence x page_bytes_per_block / 2\ntotal_bytes = elements_per_sequence x sequences x precision_bytes",
+        note:
+          "页模型取自 vllm-ascend：block_size=128 时 4 个 kv_source 槽页大小为 [131072, 131072, 131072, 147712]（测试值 540928），"
+          + "线上 candidate_topk_blocks=2048 再多出约 32512 字节，故取 573440 字节/页；BF16 下 1M token 约 4.17 GiB/device，"
+          + "与 vllm-ascend DeepSeek-V4.1-Flash 部署文档的 4.18 GiB 一致。",
+      };
+    }
+
+    if (formula === "minimax_msa") {
+      const layers = getField(model, "num_hidden_layers");
+      const fullLayers = getField(model, "full_attention_layers");
+      const sparseLayers = getField(model, "sparse_attention_layers");
+      const kvHeads = getField(model, "num_key_value_heads");
+      const headDim = getField(model, "head_dim");
+      const indexDim = getField(model, "index_head_dim");
+      const indexKeyHeads = getField(model, "index_num_key_heads");
+      const indexQueryHeads = optionalField(model, "index_n_heads", kvHeads);
+      const blockSize = getField(model, "index_block_size");
+      const topkBlocks = getField(model, "index_topk_blocks");
+      const localBlocks = optionalField(model, "index_local_blocks", 0);
+      const mtpModules = optionalField(model, "num_mtp_modules", 0);
+      const nextnLayers = optionalField(model, "num_nextn_predict_layers", 0);
+      const kvElementsPerToken = layers * 2 * kvHeads * headDim;
+      const indexerElementsPerToken = sparseLayers * indexKeyHeads * indexDim;
+      const elementsPerToken = kvElementsPerToken + indexerElementsPerToken;
+      const kvElements = kvElementsPerToken * tokens;
+      const indexerElements = indexerElementsPerToken * tokens;
+
+      return {
+        elementsPerSequence: elementsPerToken * tokens,
+        elementsPerToken,
+        formulaLabel: FORMULA_LABELS[formula],
+        formulaText:
+          "kv_bytes = tokens * layers * 2 * num_key_value_heads * head_dim * kv_precision_bytes\nindexer_bytes = tokens * sparse_attention_layers * index_num_key_heads * index_head_dim * indexer_precision_bytes\ntotal_bytes = sequences * (kv_bytes + indexer_bytes)",
+        formulaRows: [
+          {
+            name: "kv_bytes",
+            expression: "tokens x layers x 2 x num_key_value_heads x head_dim x kv_precision_bytes",
+            description: "For one sequence, MiniMax M3 stores ordinary main K/V cache for both full-attention and sparse-attention layers.",
+          },
+          {
+            name: "indexer_bytes",
+            expression: "tokens x sparse_attention_layers x index_num_key_heads x index_head_dim x indexer_precision_bytes",
+            description: "For one sequence, MSA sparse layers keep a key-only side cache for the lightning indexer; index_n_heads affects scoring, not the stored index-key cache width.",
+          },
+          {
+            name: "total_bytes",
+            expression: "sequences x (kv_bytes + indexer_bytes)",
+            description: "Combined main KV cache and MSA index-key side cache for all concurrent sequences.",
+          },
+        ],
+        note: "MiniMax Sparse Attention (MSA) uses a lightweight indexer to pick the most relevant KV blocks for each query, so long-context attention can read a sparse subset of the cached tokens while keeping a separate indexer cache for block selection.",
+        byteGroups: [
+          { role: "kv", label: "KV cache", heads: kvHeads, elements: kvElements },
+          { role: "indexer", label: "Indexer cache", heads: indexKeyHeads, elements: indexerElements },
+        ],
+        components: [
+          ["Main layers", layers],
+          ["Full-attention layers", fullLayers, "Dense/full-attention layers without the MSA indexer branch."],
+          ["Sparse-attention layers", sparseLayers, "MSA layers that add a key-only indexer side cache."],
+          ["KV elements per token", kvElementsPerToken, "Main K/V elements per token before applying KV precision."],
+          ["Indexer elements per token", indexerElementsPerToken, "MSA index-key elements per token before applying indexer precision."],
+          ["Index Q heads", indexQueryHeads, "Indexer query heads used for scoring selected KV blocks."],
+          ["Index K heads", indexKeyHeads, "Stored Indexer key heads used by both cache sizing and TP distribution."],
+          ["Index block size", blockSize, "Number of tokens per sparse-selection block. This is not a sliding-window cache cap."],
+          ["Top-k blocks", topkBlocks, "Sparse blocks selected by the indexer for each query."],
+          ["Local blocks", localBlocks, "Recent local blocks always visible to the sparse attention path."],
+          ["MTP modules not included", mtpModules, "The public MiniMax M3 checkpoint/config exposes MTP fields, but bundled MTP weights are not modeled in the base serving path."],
+          ["Next-N layers not included", nextnLayers, "Config field retained for traceability; draft KV is not included for MiniMax M3."],
+          ["Model fields", fieldList(model, ["num_hidden_layers", "full_attention_layers", "sparse_attention_layers", "num_key_value_heads", "head_dim", "index_head_dim", "index_n_heads", "index_num_key_heads", "index_block_size", "index_topk_blocks", "index_local_blocks", "indexer_fixed_precision_id"])],
+        ],
+      };
+    }
+
+    if (formula === "deepseek_v4_hybrid") {
+      const headDim = getField(model, "head_dim");
+      const indexDim = getField(model, "index_head_dim");
+      const indexKeyHeads = getField(model, "index_num_key_heads");
+      const slidingWindow = getField(model, "sliding_window");
+      const layers = getField(model, "num_hidden_layers");
+      const allRatios = Array.isArray(model.fields.compress_ratios)
+        ? model.fields.compress_ratios.map((ratio) => Number(ratio))
+        : [];
+      const mainRatios = allRatios.slice(0, layers);
+      const draftRatios = allRatios.slice(layers);
+      const activeRatios = includeDraftKvCache ? mainRatios.concat(draftRatios) : mainRatios;
+
+      if (!activeRatios.length) {
+        throw new Error(`Model ${model.id} is missing compress_ratios`);
+      }
+
+      let windowElements = 0;
+      let compressedElements = 0;
+      let indexerElements = 0;
+      const ratioZeroLayers = countByValue(activeRatios, 0);
+      const ratioFourLayers = countByValue(activeRatios, 4);
+      const ratio128Layers = countByValue(activeRatios, 128);
+      const ratioZeroElements = ratioZeroLayers * slidingWindow * headDim;
+
+      activeRatios.forEach((ratio) => {
+        windowElements += slidingWindow * headDim;
+        if (ratio > 0) {
+          compressedElements += Math.floor(tokens / ratio) * headDim;
+        }
+        if (ratio === 4) {
+          indexerElements += Math.floor(tokens / 4) * indexKeyHeads * indexDim;
+        }
+      });
+
+      const attentionElements = windowElements + compressedElements;
+      const elementsPerSequence = attentionElements + indexerElements;
+      return {
+        elementsPerSequence,
+        elementsPerToken: elementsPerSequence / tokens,
+        formulaLabel: FORMULA_LABELS[formula],
+        formulaText:
+          "sliding_kv_bytes = active_layers * sliding_window * head_dim * kv_precision_bytes\ncompressed_kv_bytes = sum_ratio>0(floor(tokens / compress_ratio) * head_dim) * kv_precision_bytes\nkv_bytes = sliding_kv_bytes + compressed_kv_bytes\nindexer_bytes = ratio4_layers * floor(tokens / 4) * index_num_key_heads * index_head_dim * indexer_precision_bytes\ntotal_bytes = sequences * (kv_bytes + indexer_bytes)",
+        formulaRows: [
+          {
+            name: "sliding_kv_bytes",
+            expression: "active_layers x sliding_window x head_dim x kv_precision_bytes",
+            description: "Includes ratio=0 layers. Ratio=0 layers only contribute this fixed sliding-window KV and do not add compressed KV slots.",
+          },
+          {
+            name: "compressed_kv_bytes",
+            expression: "sum over ratio>0 layers: floor(tokens / compress_ratio) x head_dim x kv_precision_bytes",
+            description: "Compressed KV cache from layers whose compress_ratio is greater than zero; each layer keeps floor(tokens / compress_ratio) compressed slots.",
+          },
+          {
+            name: "kv_bytes",
+            expression: "sliding_kv_bytes + compressed_kv_bytes",
+            description: "Main DeepSeek V4 KV cache before adding the separate indexer cache.",
+          },
+          {
+            name: "indexer_bytes",
+            expression:
+              "ratio4_layers x floor(tokens / 4) x index_num_key_heads x index_head_dim x indexer_precision_bytes",
+            description: "Ratio=4 layers keep an extra compressed indexer cache that can use a separate precision.",
+          },
+          {
+            name: "total_bytes",
+            expression: "sequences x (kv_bytes + indexer_bytes)",
+            description: "Combined DeepSeek V4 cache payload for all concurrent sequences.",
+          },
+        ],
+        note: "Production estimate uses the official sliding-window/compressed-cache layout. The default DeepSeek V4 setting uses FP8 attention cache and FP4 indexer cache.",
+        byteGroups: [
+          { role: "kv", label: "KV cache", heads: 1, elements: attentionElements },
+          { role: "indexer", label: "Indexer cache", heads: indexKeyHeads, elements: indexerElements },
+        ],
+        components: [
+          ["Main layers", mainRatios.length],
+          ["Draft layers included", includeDraftKvCache ? draftRatios.length : 0, "Extra MTP/draft layers after the main transformer layers. In DeepSeek V4 configs these are ratio=0 layers."],
+          ["Ratio=4 layers", ratioFourLayers, "Layers whose compressed cache ratio is 4; these layers also carry indexer cache."],
+          ["Ratio=128 layers", ratio128Layers, "Layers whose compressed cache keeps floor(tokens / 128) compressed KV slots."],
+          ["Ratio=0 layers", ratioZeroLayers, "Layers with no compressed KV segment; they keep only the sliding-window KV cache."],
+          ["Ratio=0 KV elements", ratioZeroElements, "The ratio=0 contribution: ratio0_layers x sliding_window x head_dim."],
+          ["Sliding-window elements", windowElements, "Per-layer local KV reserve: sliding_window x head_dim, summed across active layers."],
+          ["Compressed elements", compressedElements, "Compressed KV elements from layers with compress_ratio greater than zero."],
+          ["KV elements", attentionElements, "Sliding-window plus compressed attention cache elements before applying KV precision."],
+          ["Indexer elements", indexerElements, "Compressed indexer elements from ratio=4 layers before applying indexer precision."],
+          ["Index K heads", indexKeyHeads, "Stored Indexer key heads used by both cache sizing and TP distribution."],
+        ],
+      };
+    }
+
+    throw new Error(`Unsupported formula: ${formula}`);
+  }
+
+  function mergeSpeculativeDraft(elementPlan, draftModel, tokens) {
+    const draftPlan = calculateElementsPerSequence(draftModel, tokens, {
+      includeDraftKvCache: false,
+      includeLinearAttentionState: false,
+    });
+    const draftLabel = (draftModel && (draftModel.repo_id || draftModel.label || draftModel.id)) || "speculative draft";
+    const draftHref =
+      draftModel && typeof draftModel.source_url === "string"
+        ? draftModel.source_url.replace(/\/raw\/[^\/]+\/.*$/, "")
+        : undefined;
+    const draftGroups = (draftPlan.byteGroups || []).map((group) => ({
+      ...group,
+      label: `Draft ${group.label || "KV cache"}`,
+    }));
+    const draftNames = (draftPlan.formulaRows || []).map((row) => row.name);
+    const draftRows = (draftPlan.formulaRows || []).map((row) => {
+      let expression = row.expression;
+      draftNames.forEach((name) => {
+        expression = expression.replace(new RegExp(`\\b${name}\\b`, "g"), `draft_${name}`);
+      });
+      expression = expression.replace(/\bnum_key_value_heads\b/g, "draft_num_key_value_heads");
+      return {
+        name: `draft_${row.name}`,
+        expression,
+        description: `[${draftLabel}] ${row.description || ""}`.trim(),
+      };
+    });
+    return {
+      ...elementPlan,
+      elementsPerSequence: elementPlan.elementsPerSequence + draftPlan.elementsPerSequence,
+      elementsPerToken: elementPlan.elementsPerToken + draftPlan.elementsPerToken,
+      formulaLabel: `${elementPlan.formulaLabel} + speculative draft`,
+      formulaRows: (elementPlan.formulaRows || []).concat(draftRows),
+      note: `${elementPlan.note} Speculative draft cache for ${draftLabel} is included.`,
+      byteGroups: (elementPlan.byteGroups || []).concat(draftGroups),
+      components: elementPlan.components,
+      speculative: {
+        label: draftLabel,
+        href: draftHref,
+        description: "Speculative decoding draft model whose KV cache is added on top of the target model.",
+        components: draftPlan.components,
+      },
+    };
+  }
+
+  function bytesPerElementForGroup(precision, role) {
+    if ((role === "kv" || role === "attention") && Number.isFinite(precision.kvBytesPerElement)) {
+      return precision.kvBytesPerElement;
+    }
+    if (role === "indexer" && Number.isFinite(precision.indexerBytesPerElement)) {
+      return precision.indexerBytesPerElement;
+    }
+    if (Number.isFinite(precision.bytesPerElement)) return precision.bytesPerElement;
+    throw new Error(`Precision ${precision.label} does not define bytes for ${role} cache`);
+  }
+
+  function calculateCacheGroups(elementPlan, precision) {
+    const groups = elementPlan.byteGroups || [{ role: "cache", heads: 1, elements: elementPlan.elementsPerSequence }];
+    return groups.map((group) => ({
+      role: group.role,
+      label: group.label || "KV cache",
+      heads: toPositiveInteger(group.heads, 1),
+      elements: group.elements,
+      bytesPerSequence: Number.isFinite(group.bytesPerSequence)
+        ? group.bytesPerSequence
+        : group.elements * bytesPerElementForGroup(precision, group.role),
+    }));
+  }
+
+  function distributeHeads(heads, tensorParallel) {
+    const globalHeads = toPositiveInteger(heads, 1);
+    const tp = toPositiveInteger(tensorParallel, 1);
+    let localHeads;
+    if (globalHeads >= tp && globalHeads % tp === 0) {
+      localHeads = globalHeads / tp;
+    } else if (globalHeads < tp && tp % globalHeads === 0) {
+      localHeads = 1;
+    } else {
+      throw new RangeError(
+        `Cache group with ${globalHeads} heads cannot be distributed across TP size ${tp}`,
+      );
+    }
+    const physicalHeads = localHeads * tp;
+    return {
+      heads: globalHeads,
+      localHeads,
+      replicated: physicalHeads > globalHeads,
+      replicationFactor: physicalHeads / globalHeads,
+      perDeviceRatio: localHeads / globalHeads,
+    };
+  }
+
+  function precisionComponents(precision) {
+    if (
+      Number.isFinite(precision.kvBytesPerElement) ||
+      Number.isFinite(precision.indexerBytesPerElement)
+    ) {
+      return [
+        ["KV precision bytes", precision.kvBytesPerElement],
+        ["Indexer precision bytes", precision.indexerBytesPerElement],
+      ];
+    }
+    return [["Precision bytes", precision.bytesPerElement]];
+  }
+
+  function calculate(model, input, options) {
+    const tokens = toPositiveInteger(input.tokens, model.default_tokens || 4096);
+    const sequences = toPositiveInteger(input.sequences, 1);
+    const tensorParallel = toPositiveInteger(input.tensorParallel, 1);
+    const precisionId = input.precision || defaultPrecisionId(model, options);
+    const precision = getPrecisionProfile(
+      precisionId,
+      options,
+      defaultPrecisionId(model, options),
+    );
+    const indexerPrecision = hasIndexerCache(model)
+      ? getIndexerPrecisionProfile(
+          input.indexerPrecision || defaultIndexerPrecisionId(model, options, precisionId),
+          options,
+          model,
+          precisionId,
+        )
+      : null;
+    const cachePrecision = indexerPrecision
+      ? {
+          label: precision.label,
+          bytesPerElement: precision.bytesPerElement,
+          kvBytesPerElement: precision.bytesPerElement,
+          indexerBytesPerElement: indexerPrecision.bytesPerElement,
+        }
+      : precision;
+    let elementPlan = calculateElementsPerSequence(model, tokens, {
+      includeDraftKvCache: hasDraftKvCache(model) && toBoolean(input.includeDraftKvCache),
+      includeLinearAttentionState: hasLinearAttentionState(model) && toBoolean(input.includeLinearAttentionState),
+      specTokens: input.specTokens,
+    });
+    if (input.speculativeModel) {
+      elementPlan = mergeSpeculativeDraft(elementPlan, input.speculativeModel, tokens);
+    }
+    // dsv41_paged 直接按物理页给出字节数（页内已含各段 dtype），不再乘精度字节。
+    const effectiveCachePrecision = elementPlan.bytesAlready
+      ? {
+          label: precision.label,
+          bytesPerElement: 1,
+          kvBytesPerElement: 1,
+          indexerBytesPerElement: 1,
+        }
+      : cachePrecision;
+
+    const cacheGroupsPerSequence = calculateCacheGroups(elementPlan, effectiveCachePrecision).map((group) => {
+      const distribution = distributeHeads(group.heads, tensorParallel);
+      return {
+        ...group,
+        ...distribution,
+        bytesPerHeadPerSequence: group.bytesPerSequence / distribution.heads,
+        perDeviceBytesPerSequence:
+          (group.bytesPerSequence / distribution.heads) * distribution.localHeads,
+      };
+    });
+    const bytesPerSequence = cacheGroupsPerSequence.reduce((total, group) => total + group.bytesPerSequence, 0);
+    const totalBytes = bytesPerSequence * sequences;
+    const cacheGroups = cacheGroupsPerSequence.map((group) => {
+      const bytes = group.bytesPerSequence * sequences;
+      const perDeviceBytes = group.perDeviceBytesPerSequence * sequences;
+      return {
+        role: group.role,
+        label: group.label,
+        heads: group.heads,
+        localHeads: group.localHeads,
+        replicated: group.replicated,
+        replicationFactor: group.replicationFactor,
+        bytesPerHead: group.bytesPerHeadPerSequence * sequences,
+        elements: Number.isFinite(group.elements) ? group.elements * sequences : undefined,
+        bytes,
+        perDeviceBytes,
+        allDeviceBytes: perDeviceBytes * tensorParallel,
+      };
+    });
+    const perDeviceBytes = cacheGroups.reduce((total, group) => total + group.perDeviceBytes, 0);
+    const allDeviceBytes = cacheGroups.reduce((total, group) => total + group.allDeviceBytes, 0);
+    const kvBytes = cacheGroups
+      .filter((group) => group.role === "kv" || group.role === "attention" || group.role === "cache")
+      .reduce((total, group) => total + group.bytes, 0);
+    const indexerBytes = cacheGroups
+      .filter((group) => group.role === "indexer")
+      .reduce((total, group) => total + group.bytes, 0);
+
+    return {
+      modelId: model.id,
+      modelLabel: model.label,
+      precisionLabel: precision.label,
+      indexerPrecisionLabel: indexerPrecision ? indexerPrecision.label : undefined,
+      bytesPerElement: precision.bytesPerElement,
+      tokens,
+      sequences,
+      totalCachedTokens: tokens * sequences,
+      tensorParallel,
+      totalBytes,
+      totalGB: totalBytes / BYTES_PER_GB,
+      totalGiB: totalBytes / BYTES_PER_GIB,
+      kvBytes,
+      kvGiB: kvBytes / BYTES_PER_GIB,
+      indexerBytes,
+      indexerGiB: indexerBytes / BYTES_PER_GIB,
+      bytesPerSequence,
+      bytesPerToken: bytesPerSequence / tokens,
+      perDeviceBytes,
+      perDeviceGiB: perDeviceBytes / BYTES_PER_GIB,
+      allDeviceBytes,
+      cacheGroups,
+      elementPlan,
+      components: elementPlan.components.concat(precisionComponents(cachePrecision)),
+    };
+  }
+
+  function formatNumber(value, digits) {
+    return Number(value).toLocaleString(undefined, {
+      maximumFractionDigits: digits,
+      minimumFractionDigits: digits,
+    });
+  }
+
+  function formatBytes(bytes) {
+    if (bytes >= BYTES_PER_GIB) return `${formatNumber(bytes / BYTES_PER_GIB, RESULT_DIGITS)} GiB`;
+    if (bytes >= 1024 ** 2) return `${formatNumber(bytes / 1024 ** 2, RESULT_DIGITS)} MiB`;
+    if (bytes >= 1024) return `${formatNumber(bytes / 1024, RESULT_DIGITS)} KiB`;
+    return `${formatNumber(bytes, RESULT_DIGITS)} B`;
+  }
+
+  function modelFamily(model) {
+    const family = model.family || "Other";
+    return family.indexOf("Qwen") === 0 ? "Qwen" : family;
+  }
+
+  function groupModels(models) {
+    return models.reduce((groups, model) => {
+      const key = modelFamily(model);
+      if (!groups[key]) groups[key] = [];
+      groups[key].push(model);
+      return groups;
+    }, {});
+  }
+
+  function modelById(models, id) {
+    return models.find((model) => model.id === id) || models[0];
+  }
+
+  function setText(root, selector, value) {
+    const node = root.querySelector(selector);
+    if (node) node.textContent = value;
+  }
+
+  function appendHelp(parent, description) {
+    if (!description) return;
+    const help = document.createElement("button");
+    help.type = "button";
+    help.className = "kv-help";
+    help.textContent = "?";
+    help.setAttribute("aria-label", description);
+    help.dataset.kvTooltip = description;
+    help.addEventListener("click", (event) => {
+      event.preventDefault();
+      const wasOpen = help.dataset.kvOpen === "true";
+      document.querySelectorAll(".kv-help[data-kv-open='true']").forEach((node) => {
+        delete node.dataset.kvOpen;
+      });
+      if (!wasOpen) help.dataset.kvOpen = "true";
+    });
+    help.addEventListener("blur", () => {
+      delete help.dataset.kvOpen;
+    });
+    parent.appendChild(help);
+  }
+
+  function renderMetricCard(label, value) {
+    const item = document.createElement("div");
+    const key = document.createElement("span");
+    key.textContent = label;
+    const val = document.createElement("strong");
+    val.textContent = value;
+    item.append(key, val);
+    return item;
+  }
+
+  function renderMetrics(root, result) {
+    const list = root.querySelector("[data-kv-metrics]");
+    if (!list) return;
+    list.innerHTML = "";
+
+    const metrics = [];
+    if (result.indexerPrecisionLabel) {
+      metrics.push([
+        "KV cache size",
+        formatBytes(result.kvBytes),
+      ]);
+      metrics.push([
+        "Indexer cache size",
+        formatBytes(result.indexerBytes),
+      ]);
+    } else if (result.cacheGroups.length > 1) {
+      result.cacheGroups.forEach((group) => {
+        metrics.push([
+          `${group.label} size`,
+          formatBytes(group.bytes),
+        ]);
+      });
+    }
+    metrics.push([
+      "Per token size",
+      formatBytes(result.bytesPerToken),
+    ]);
+
+    metrics.forEach(([label, value]) => {
+      list.appendChild(renderMetricCard(label, value));
+    });
+  }
+
+  function renderComponents(root, result) {
+    const list = root.querySelector("[data-kv-components]");
+    if (!list) return;
+    list.innerHTML = "";
+    result.components.forEach(([label, value, description]) => {
+      const item = document.createElement("div");
+      item.className = "kv-breakdown-row";
+      const key = document.createElement("span");
+      key.textContent = label;
+      appendHelp(key, description);
+      const val = document.createElement("strong");
+      val.textContent = typeof value === "number" ? formatNumber(value, Number.isInteger(value) ? 0 : 2) : value;
+      item.append(key, val);
+      list.appendChild(item);
+    });
+  }
+
+  function renderFormulaRows(root, elementPlan) {
+    const list = root.querySelector("[data-kv-formula-rows]");
+    if (!list) return;
+    const rows = Array.isArray(elementPlan.formulaRows) && elementPlan.formulaRows.length
+      ? elementPlan.formulaRows
+      : [{ name: "total_bytes", expression: elementPlan.formulaText }];
+
+    list.innerHTML = "";
+    rows.forEach((row) => {
+      const item = document.createElement("div");
+      item.className = "kv-formula-row";
+
+      const name = document.createElement("span");
+      name.className = "kv-formula-name";
+      name.textContent = row.name;
+      appendHelp(name, row.description);
+
+      const equals = document.createElement("span");
+      equals.className = "kv-formula-equals";
+      equals.textContent = "=";
+
+      const expression = document.createElement("span");
+      expression.className = "kv-formula-expression";
+      expression.textContent = row.expression;
+
+      item.append(name, equals, expression);
+      list.appendChild(item);
+    });
+  }
+
+  function sortedModelFamilies(models) {
+    return Object.keys(groupModels(models)).sort();
+  }
+
+  function modelsForFamily(models, family) {
+    return models
+      .filter((model) => modelFamily(model) === family);
+  }
+
+  function populateModelFamilies(select, models, preferredFamily) {
+    if (!select) return;
+    const families = sortedModelFamilies(models);
+    select.innerHTML = "";
+    families.forEach((family) => {
+      const item = document.createElement("option");
+      item.value = family;
+      item.textContent = family;
+      select.appendChild(item);
+    });
+    select.value = families.includes(preferredFamily) ? preferredFamily : families[0];
+  }
+
+  function populateModelsForFamily(select, models, family, preferredModelId) {
+    if (!select) return;
+    const familyModels = modelsForFamily(models, family);
+    select.innerHTML = "";
+    familyModels.forEach((model) => {
+      const item = document.createElement("option");
+      item.value = model.id;
+      item.textContent = model.label;
+      select.appendChild(item);
+    });
+    const ids = familyModels.map((model) => model.id);
+    select.value = ids.includes(preferredModelId) ? preferredModelId : ids[0];
+  }
+
+  function rawPrecisionOptions(data) {
+    return data.precision_options || [];
+  }
+
+  function rawIndexerPrecisionOptions(data) {
+    return data.indexer_precision_options || data.precision_options || [];
+  }
+
+  function populateSelect(select, options, preferredValue) {
+    if (!select) return;
+    select.innerHTML = "";
+    options.forEach((option) => {
+      const item = document.createElement("option");
+      item.value = option.id;
+      item.textContent = option.label;
+      select.appendChild(item);
+    });
+    const values = options.map((option) => option.id);
+    select.value = values.includes(preferredValue) ? preferredValue : values[0];
+  }
+
+  function populatePrecisionOptions(root, data, model) {
+    const select = root.querySelector("[data-kv-input='precision']");
+    const preferredValue = isDeepSeekV4(model) ? "fp8_int8" : "bf16_fp16";
+    populateSelect(select, rawPrecisionOptions(data), preferredValue);
+  }
+
+  function populateIndexerPrecisionOptions(root, data, model) {
+    const control = root.querySelector("[data-kv-indexer-control]");
+    const select = root.querySelector("[data-kv-input='indexerPrecision']");
+    const precisionSelect = root.querySelector("[data-kv-input='precision']");
+    const showIndexerPrecision = hasIndexerCache(model);
+    if (control) control.hidden = !showIndexerPrecision;
+    if (select) select.disabled = false;
+    if (showIndexerPrecision) {
+      const fixedPrecisionId = fixedIndexerPrecisionId(model);
+      const options = fixedPrecisionId
+        ? rawIndexerPrecisionOptions(data).filter((option) => option.id === fixedPrecisionId)
+        : rawIndexerPrecisionOptions(data);
+      const preferredValue = defaultIndexerPrecisionId(
+        model,
+        { indexerPrecisionOptions: data.indexer_precision_options, precisionOptions: data.precision_options },
+        precisionSelect ? precisionSelect.value : undefined,
+      );
+      populateSelect(select, options, preferredValue);
+      if (select && fixedPrecisionId) select.disabled = true;
+    }
+  }
+
+  function syncDraftControl(root, model) {
+    const control = root.querySelector("[data-kv-draft-control]");
+    const checkbox = root.querySelector("[data-kv-input='includeDraftKvCache']");
+    const showDraftControl = hasDraftKvCache(model);
+    if (control) control.hidden = !showDraftControl;
+    if (checkbox && !showDraftControl) checkbox.checked = false;
+    if (checkbox && showDraftControl) checkbox.checked = false;
+  }
+
+  function syncLinearStateControl(root, model) {
+    const control = root.querySelector("[data-kv-linear-state-control]");
+    const checkbox = root.querySelector("[data-kv-input='includeLinearAttentionState']");
+    const showLinearStateControl = hasLinearAttentionState(model);
+    if (control) control.hidden = !showLinearStateControl;
+    if (checkbox) checkbox.checked = false;
+  }
+
+  function setCheckboxHelp(root) {
+    root.querySelectorAll("[data-kv-inline-help]").forEach((node) => {
+      appendHelp(node, node.getAttribute("data-kv-inline-help"));
+    });
+  }
+
+  function hasInputValue(input) {
+    return input && typeof input.value !== "undefined";
+  }
+
+  function inputValue(input, fallback) {
+    return hasInputValue(input) ? input.value : fallback;
+  }
+
+  function checkboxValue(input) {
+    return input && input.checked;
+  }
+
+  function addInputListeners(inputs, update) {
+    Object.values(inputs).forEach((input) => {
+      if (!input || input === inputs.model || input === inputs.modelFamily) return;
+      input.addEventListener("input", update);
+      input.addEventListener("change", update);
+    });
+  }
+
+  function initialize(root, data) {
+    const models = data.models || [];
+    if (!root || !models.length) return;
+    setCheckboxHelp(root);
+
+    const inputs = {
+      modelFamily: root.querySelector("[data-kv-input='modelFamily']"),
+      model: root.querySelector("[data-kv-input='model']"),
+      tokens: root.querySelector("[data-kv-input='tokens']"),
+      sequences: root.querySelector("[data-kv-input='sequences']"),
+      precision: root.querySelector("[data-kv-input='precision']"),
+      indexerPrecision: root.querySelector("[data-kv-input='indexerPrecision']"),
+      includeDraftKvCache: root.querySelector("[data-kv-input='includeDraftKvCache']"),
+      includeLinearAttentionState: root.querySelector("[data-kv-input='includeLinearAttentionState']"),
+      tensorParallel: root.querySelector("[data-kv-input='tensorParallel']"),
+    };
+
+    function selectedModel() {
+      return modelById(models, inputs.model.value);
+    }
+
+    function selectedFamily() {
+      const model = selectedModel();
+      return inputValue(inputs.modelFamily, modelFamily(model));
+    }
+
+    function syncModelDefaults() {
+      const model = selectedModel();
+      populatePrecisionOptions(root, data, model);
+      populateIndexerPrecisionOptions(root, data, model);
+      syncDraftControl(root, model);
+      syncLinearStateControl(root, model);
+    }
+
+    function update() {
+      try {
+        const model = selectedModel();
+        const result = calculate(
+          model,
+          {
+            tokens: inputValue(inputs.tokens, model.default_tokens || 4096),
+            sequences: inputValue(inputs.sequences, 1),
+            precision: inputValue(inputs.precision, undefined),
+            indexerPrecision: inputValue(inputs.indexerPrecision, undefined),
+            includeDraftKvCache: checkboxValue(inputs.includeDraftKvCache),
+            includeLinearAttentionState: checkboxValue(inputs.includeLinearAttentionState),
+            tensorParallel: inputValue(inputs.tensorParallel, 1),
+          },
+          {
+            precisionOptions: data.precision_options,
+            indexerPrecisionOptions: data.indexer_precision_options,
+          },
+        );
+
+        setText(root, "[data-kv-output='totalGiB']", `${formatNumber(result.totalGiB, RESULT_DIGITS)} GiB`);
+        setText(root, "[data-kv-output='totalGB']", `= ${formatNumber(result.totalGB, RESULT_DIGITS)} GB`);
+        renderMetrics(root, result);
+        setText(root, "[data-kv-output='formulaLabel']", result.elementPlan.formulaLabel);
+        renderFormulaRows(root, result.elementPlan);
+        setText(root, "[data-kv-output='cacheNote']", result.elementPlan.note);
+        setText(root, "[data-kv-output='source']", model.source_url);
+        const source = root.querySelector("[data-kv-source-link]");
+        if (source) source.href = model.source_url;
+        renderComponents(root, result);
+        root.dataset.state = "ready";
+      } catch (error) {
+        root.dataset.state = "error";
+        setText(root, "[data-kv-output='cacheNote']", error.message);
+      }
+    }
+
+    const defaultModelId = inputs.model.value || models[0].id;
+    const defaultModel = modelById(models, defaultModelId);
+    populateModelFamilies(inputs.modelFamily, models, modelFamily(defaultModel));
+    populateModelsForFamily(inputs.model, models, selectedFamily(), defaultModelId);
+
+    inputs.modelFamily.addEventListener("change", () => {
+      populateModelsForFamily(inputs.model, models, inputValue(inputs.modelFamily, undefined));
+      syncModelDefaults();
+      update();
+    });
+    inputs.model.addEventListener("change", () => {
+      syncModelDefaults();
+      update();
+    });
+    addInputListeners(inputs, update);
+
+    syncModelDefaults();
+    update();
+  }
+
+  function mount(rootId, data) {
+    initialize(document.getElementById(rootId), data);
+  }
+
+  return {
+    BYTES_PER_GB,
+    BYTES_PER_GIB,
+    calculate,
+    calculateElementsPerSequence,
+    distributeHeads,
+    formatBytes,
+    modelFamily,
+    modelsForFamily,
+    mount,
+  };
+});

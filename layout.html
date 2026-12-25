@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MoE Lab · Kimi K3、DeepSeek 与 GLM 显存分析</title>
+<style>/*CSS*/</style></head>
+<body>
+<header><div class="shell top">
+<div class="brand"><svg viewBox="0 0 36 36" width="35" aria-hidden="true"><path d="m1 24 17-9 17 9-17 10Z" fill="#4430ba"/><path d="m1 17 17-9 17 9-17 10Z" fill="#755cf5" stroke="var(--card)" stroke-width="1.8"/><path d="m1 10 17-9 17 9-17 10Z" fill="#a090ff" stroke="var(--card)" stroke-width="1.8"/><path d="m18 1 17 9-17 10Z" fill="#7152f7"/></svg>MoE Lab</div>
+<nav id="nav"></nav>
+<div class="tools"><button id="docs" class="plain"></button><button id="theme" class="plain" title="切换明暗模式" aria-label="切换明暗模式"></button></div>
+</div></header>
+<main class="shell">
+<div class="heading"><div id="heading"></div><div id="actions"></div></div>
+<div id="workspace"></div>
+<footer><span>MoE Lab &nbsp; · &nbsp; 1 GiB = 1024³ B &nbsp; · &nbsp; 结果为单卡估算值</span><div><a href="https://zyang6.github.io/qwen-tools/" target="_blank" rel="noopener">Qwen Tools</a> &nbsp; / &nbsp; <a href="https://eco-sphere.github.io/infer-memory-visualizer/" target="_blank" rel="noopener">Eco-Sphere</a></div></footer>
+</main>
+<dialog id="help"><div class="row"><h2>计算说明与来源</h2><button class="plain" aria-label="关闭" onclick="this.closest('dialog').close()">✕</button></div>
+<div class="prose">
+<h3>三种结果</h3>
+<p>理论显存按目标负载计算张量的最大同时存活量。预计运行峰值增加通信、设备系统、框架和临时工作区，并按实际缓存池计算。建议配置容量等于预计运行峰值乘以 1 加安全余量比例。安全余量是规划选择，不改变前两项。异卡时顶部显示运行占比最高的卡池，分池结果见容量规划。</p>
+<p>预算不足时，运行峰值可低于理论需求。建议容量按当前池大小计算。换用容量不同的设备会改变自动分池结果，需要重新核算。均匀路由、分时执行等假设可能低估实际峰值。</p>
+<h3>训练的张量与生命周期</h3>
+<p>四个仓库共 488 份 safetensors 分片头。按 shape 与存储区间恢复逻辑元素和原始字节，分开计算路由专家、普通参数、整型路由表、主权重与 Adam 两个矩。精度组合表示显存布局，不保证硬件支持。视觉模块只计权重和训练状态，未建模图像 token 的额外激活。</p>
+<p><a href="https://docs.pytorch.org/docs/main/distributed/fsdp.fully_shard.html" target="_blank" rel="noopener">FSDP2</a> 的稠密层按 FSDP 分片，专家按 EP 与 EFSDP 切分。按包裹顺序比较前向预取、反向预取与规约。CPU 卸载不消除设备端聚合。FSDP 词表按 CP 汇聚后的完整 FP32 输出计算。实际执行若切分词表，峰值会有差异。</p>
+<p><a href="https://docs.nvidia.com/megatron-core/developer-guide/0.20.1/user-guide/features/dist_optimizer.html" target="_blank" rel="noopener">Megatron 分布式优化器</a> 按稠密与专家副本分别切分。流水并行按非交错 1F1B，各段在途数取微批数与剩余段数含本段的较小值。末段词表取 CP 局部 token 和 TP 局部词表。<a href="https://www.hiascend.com/document/detail/en/MindSpeed/2610/Core/MindSpeed_Core/docs/en/features/swap-optimizer.md" target="_blank" rel="noopener">MindSpeed Swap</a> 在更新阶段分批换入，独立于反向阶段。不含未分批的初始化峰值。</p>
+<p>重计算按每层保留入口。关闭时加上列出的前向保存张量。KDA 不展开平方注意力矩阵。K3 的 AttnRes 每 12 层追加残差，训练按不同拼接存储计数，同一份张量的多次引用只计一次。MLA、DSA 和 V4 按投影、压缩及索引区分，eager 采用稠密分数上界。门控算子使用融合或 FP32 逐块路径。算子页列出的形状属于候选峰值，同一层不同时刻不能累加。</p>
+<p>路由行数默认均匀分配，热点压力对照按每个 EP 组的输入 token 数乘以 Top-K 与本地专家数的较小值。实际行数应看分发后的本地输入，包含填充时可能超过无填充上界。分块、内核复用、低秩实现、重计算边界及路由偏斜均可能改变峰值。</p>
+<p>使用 K3 的路由专家包裹方案时，根模块包含未单独包裹的归一化与残差投影。按 <a href="https://github.com/pytorch/pytorch/blob/v2.10.0/torch/distributed/fsdp/_fully_shard/_fsdp_param.py" target="_blank" rel="noopener">Shard(0) 分片</a>逐个补齐参数首维。<a href="https://github.com/pytorch/pytorch/blob/v2.10.0/torch/distributed/fsdp/_fully_shard/_fsdp_collectives.py" target="_blank" rel="noopener">聚合与规约缓冲</a>分时比较。整层包裹及其他模型使用模块汇总近似。上一单元是否跨流保留可单独设置。</p>
+<p>训练分层表中，1A 是常驻状态，1B 是当前计算图，2A 是框架需要的额外张量，三项之和为训练分配估算。再加 2B 设备和运行时开销得到该窗口的峰值。它无法直接代表某进程自启动以来的峰值。打分与反向在不同窗口比较。分块 SiTU 仍需完整输入及反向梯度。集中 token 数仅作用于一个热点层。专家填充行在接收后另加。</p>
+<h3>推理与强化学习</h3>
+<p>缓存按 <a href="https://github.com/Eco-Sphere/kv-cache-calculator/tree/9853972797adef494b2d6665ddfe371ab77c80a4" target="_blank" rel="noopener">Eco-Sphere 缓存引擎</a> 和各模型结构处理。K3 区分 69 层 KDA 与 24 层 Gated MLA，GLM 区分 21 层独立索引，V4 按实际滑窗和压缩配置计算。4 位量化使用分组尺度，8 位按 128 × 128 块配 4 字节尺度，按模块汇总向上取整。原始格式按张量头。Zero Point 与整层反量化可独立设置。</p>
+<p><a href="https://docs.vllm.ai/en/stable/configuration/engine_args/" target="_blank" rel="noopener">vLLM 分池</a> 先扣非 KV，再按策略分配剩余缓存。手填非 KV 只影响分池。<a href="https://docs.vllm.ai/en/stable/features/sleep_mode/" target="_blank" rel="noopener">Level 1 休眠</a> 释放受管权重与 KV，进程、图与通信资源可能常驻。RL 沿用训练和推理页的配置，长度取 RL 页。Actor 更新只增加共存资源。同步、采样、打分和更新串行，不模拟异步队列与传输时延。</p>
+<h3>昇腾运行开销</h3>
+<p><a href="https://www.hiascend.com/doc_center/source/zh/canncommercial/900/API/hcclug/hcclenvref_07_0005.html" target="_blank" rel="noopener">HCCL</a> 按每域两份缓冲估算。域数由拓扑推导或手填。MC² 使用 <a href="https://github.com/Eco-Sphere/infer-memory-visualizer" target="_blank" rel="noopener">Eco-Sphere</a> 的分发与聚合缓冲布局。设备系统 4.25 GiB 和每进程框架 2 GiB 为可调规划假设。独立桶、ACLGraph、CANN 临时区和分配器空闲池默认不加。需要按相同环境独立测量。allocated 已含在 reserved 中，均不能与整卡使用量相加。</p>
+<h3>模型来源</h3><p id="sources"></p>
+<details><summary>开源许可与致谢</summary><pre>Eco-Sphere · Infer Memory Visualizer (xlsx, memory formulas)
+Eco-Sphere · KV Cache Calculator (engine and model data)
+NOTICES</pre></details>
+</div></dialog>
+<script>/*JS*/</script>
+</body></html>
